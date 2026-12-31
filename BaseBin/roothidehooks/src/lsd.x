@@ -2,8 +2,53 @@
 
 #include <spawn.h>
 #include <roothide.h>
+#include <libproc.h>
+#include <xpc/xpc.h>
 
 #include "common.h"
+
+static BOOL uicacheProcessForAuditToken(audit_token_t *token)
+{
+	if (!token) return NO;
+	char path[PATH_MAX];
+	if (proc_pidpath_audittoken(token, path, sizeof(path)) < 1) return NO;
+	const char *uicachePath = jbroot("/usr/bin/uicache");
+	if (!uicachePath) return NO;
+	char resolvedPath[PATH_MAX];
+	char resolvedUicache[PATH_MAX];
+	if (!realpath(path, resolvedPath)) return NO;
+	if (!realpath(uicachePath, resolvedUicache)) return NO;
+	return strcmp(resolvedPath, resolvedUicache) == 0;
+}
+
+static id (*orig_LSCopyEntitlementValueForAuditToken)(audit_token_t *token, CFStringRef entitlement);
+static id (*orig_LSCopyEntitlementValueForXPCConnection)(xpc_connection_t connection, CFStringRef entitlement);
+
+extern void xpc_connection_get_audit_token(xpc_connection_t connection, audit_token_t *token);
+
+static id hook_LSCopyEntitlementValueForAuditToken(audit_token_t *token, CFStringRef entitlement)
+{
+	id origValue = orig_LSCopyEntitlementValueForAuditToken(token, entitlement);
+	if (!entitlement || origValue ||
+		CFStringCompare(entitlement, CFSTR("com.apple.private.coreservices.can-register-install-results"), 0) != kCFCompareEqualTo ||
+		!uicacheProcessForAuditToken(token)) {
+		return origValue;
+	}
+	return (id)xpc_bool_create(true);
+}
+
+static id hook_LSCopyEntitlementValueForXPCConnection(xpc_connection_t connection, CFStringRef entitlement)
+{
+	id origValue = orig_LSCopyEntitlementValueForXPCConnection(connection, entitlement);
+	if (!entitlement || !connection || origValue ||
+		CFStringCompare(entitlement, CFSTR("com.apple.private.coreservices.can-register-install-results"), 0) != kCFCompareEqualTo) {
+		return origValue;
+	}
+	audit_token_t token;
+	xpc_connection_get_audit_token(connection, &token);
+	if (!uicacheProcessForAuditToken(&token)) return origValue;
+	return (id)xpc_bool_create(true);
+}
 
 extern char **environ;
 
@@ -689,6 +734,14 @@ void lsdInit(void)
 	if(_LSServer_RebuildApplicationDatabases)
 	{
 		MSHookFunction(_LSServer_RebuildApplicationDatabases, (void *)&new_LSServer_RebuildApplicationDatabases, (void **)&orig_LSServer_RebuildApplicationDatabases);
+	}
+
+	void* _LSCopyEntitlementValueForAuditToken = MSFindSymbol(coreServicesImage, "__LSCopyEntitlementValueForAuditToken");
+	void* _LSCopyEntitlementValueForXPCConnection = MSFindSymbol(coreServicesImage, "__LSCopyEntitlementValueForXPCConnection");
+	if(_LSCopyEntitlementValueForAuditToken && _LSCopyEntitlementValueForXPCConnection)
+	{
+		MSHookFunction(_LSCopyEntitlementValueForAuditToken, (void *)&hook_LSCopyEntitlementValueForAuditToken, (void **)&orig_LSCopyEntitlementValueForAuditToken);
+		MSHookFunction(_LSCopyEntitlementValueForXPCConnection, (void *)&hook_LSCopyEntitlementValueForXPCConnection, (void **)&orig_LSCopyEntitlementValueForXPCConnection);
 	}
 
 	void* _LSSchemaCacheRead = MSFindSymbol(coreServicesImage, "__LSSchemaCacheRead");

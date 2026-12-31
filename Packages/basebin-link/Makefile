@@ -6,6 +6,8 @@ package: $(TARGET)
 	@ln -s ../../basebin/jbctl .package/usr/bin/jbctl
 	@ln -s ../../basebin/opainject .package/usr/bin/opainject
 	@ln -s ../../basebin/libjailbreak.dylib .package/usr/lib/libjailbreak.dylib
+	@ln -s ../../basebin/libchoma.dylib .package/usr/lib/libchoma.dylib
+	@ln -s ../../basebin/libroothider.dylib .package/usr/lib/libroothider.dylib
 	@dpkg-deb --root-owner-group -Zzstd -b .package ./basebin-link.deb
 	@rm -rf .package
 

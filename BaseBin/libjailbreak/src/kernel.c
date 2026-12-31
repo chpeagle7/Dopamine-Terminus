@@ -329,11 +329,18 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
 						proc_csflags_set(proc, CS_DEBUGGED);
 
 						task_set_memory_ownership_transfer(task, true);
-						vm_map_flags flags = { 0 };
-						kreadbuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
-						flags.switch_protect = false;
-						flags.cs_debugged = true;
-						kwritebuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
+						if (__builtin_available(iOS 27.0, *)) {
+							// The vm_map_flag offset/layout used on older iOS versions no longer
+							// applies on iOS 27; writing it there corrupts the process address
+							// space and makes mmap fail with ENOMEM.
+						}
+						else {
+							vm_map_flags flags = { 0 };
+							kreadbuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
+							flags.switch_protect = false;
+							flags.cs_debugged = true;
+							kwritebuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
+						}
 					}
 					// For pmap_cs (arm64e) devices, this is enough to get unsigned code to run
 					pmap_cs_allow_invalid(pmap);

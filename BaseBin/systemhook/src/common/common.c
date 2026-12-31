@@ -278,7 +278,11 @@ static int spawn_exec_hook_common(bool isExec,
 				}
 			}
 			if (!hasExecFlag && !isExec && getuid() != 0) {
-				struct _posix_spawn_persona_info *personaInfo = *(struct _posix_spawn_persona_info **)(attrStruct + POSIX_SPAWNATTR_OFF_PERSONA);
+				size_t personaOffset = POSIX_SPAWNATTR_OFF_PERSONA;
+				if (__builtin_available(iOS 27.0, *)) {
+					personaOffset = POSIX_SPAWNATTR_OFF_PERSONA_IOS27;
+				}
+				struct _posix_spawn_persona_info *personaInfo = *(struct _posix_spawn_persona_info **)(attrStruct + personaOffset);
 				if (personaInfo) {
 					if (personaInfo->pspi_id == 99 && (personaInfo->pspi_flags & POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE)) {
 						if (personaInfo->pspi_flags & POSIX_SPAWN_PERSONA_UID) {
@@ -384,7 +388,11 @@ static int spawn_exec_hook_common(bool isExec,
 
 	// Revert any modifications to attr
 	if (personaModified) {
-		struct _posix_spawn_persona_info *personaInfo = *(struct _posix_spawn_persona_info **)(attrStruct + POSIX_SPAWNATTR_OFF_PERSONA);
+		size_t personaOffset = POSIX_SPAWNATTR_OFF_PERSONA;
+		if (__builtin_available(iOS 27.0, *)) {
+			personaOffset = POSIX_SPAWNATTR_OFF_PERSONA_IOS27;
+		}
+		struct _posix_spawn_persona_info *personaInfo = *(struct _posix_spawn_persona_info **)(attrStruct + personaOffset);
 		if (personaInfo) {
 			personaInfo->pspi_uid = personaOrigUid;
 			personaInfo->pspi_gid = personaOrigGid;

@@ -40,4 +40,8 @@ NSString* getProcessName()
 		extern void sbInit(void);
 		sbInit();
 	}
+	else if ([processName isEqualToString:@"uicache"]) {
+		extern void uicacheInit(void);
+		uicacheInit();
+	}
 }

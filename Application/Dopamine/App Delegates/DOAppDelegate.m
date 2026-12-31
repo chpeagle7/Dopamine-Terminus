@@ -14,8 +14,17 @@
 @implementation DOAppDelegate
 
 
+extern int DORunTerminusJBSelfTest(void);
+
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    // Override point for customization after application launch.
+    if (getenv("DOPAMINE_TERMINUS_JB_SELFTEST")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int rc = DORunTerminusJBSelfTest();
+            fflush(stdout);
+            sleep(1);
+            exit(rc);
+        });
+    }
     return YES;
 }
 

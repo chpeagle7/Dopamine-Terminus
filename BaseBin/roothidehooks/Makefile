@@ -30,4 +30,4 @@ after-roothidehooks-all::
 	install_name_tool -delete_rpath @loader_path/.jbroot/Library/Frameworks $(THEOS_OBJ_DIR)/roothidehooks.dylib || true
 	install_name_tool -add_rpath @loader_path/present -add_rpath @loader_path/fallback $(THEOS_OBJ_DIR)/roothidehooks.dylib
 	install_name_tool -change @loader_path/.jbroot/usr/lib/libsubstrate.dylib @rpath/CydiaSubstrate.framework/CydiaSubstrate $(THEOS_OBJ_DIR)/roothidehooks.dylib
-	ldid -S $(THEOS_OBJ_DIR)/roothidehooks.dylib
+	ldid -Cadhoc -S $(THEOS_OBJ_DIR)/roothidehooks.dylib

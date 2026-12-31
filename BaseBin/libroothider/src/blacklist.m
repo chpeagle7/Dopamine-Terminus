@@ -76,13 +76,25 @@ bool isBlacklistedApp(const char* identifier)
     NSDictionary* roothideConfig = [NSDictionary dictionaryWithContentsOfFile:configFilePath];
     if(!roothideConfig) return false;
 
+    BOOL whitelistMode = false;
+    NSDictionary* settings = roothideConfig[@"settings"];
+    if([settings isKindOfClass:[NSDictionary class]]) {
+        whitelistMode = [settings[@"whitelistMode"] boolValue];
+    }
+    if(!whitelistMode) {
+        NSNumber* topLevelWhitelistMode = roothideConfig[@"whitelistMode"];
+        if([topLevelWhitelistMode isKindOfClass:[NSNumber class]]) {
+            whitelistMode = topLevelWhitelistMode.boolValue;
+        }
+    }
+
     NSDictionary* appconfig = roothideConfig[@"appconfig"];
-    if(!appconfig) return false;
+    if([appconfig isKindOfClass:[NSDictionary class]]) {
+        NSNumber* blacklisted = appconfig[@(identifier)];
+        if(blacklisted) return blacklisted.boolValue;
+    }
 
-    NSNumber* blacklisted = appconfig[@(identifier)];
-    if(!blacklisted) return false;
-
-    return blacklisted.boolValue;
+    return whitelistMode;
 }
 
 bool isBlacklistedPath(const char* path)

@@ -65,10 +65,25 @@ void loadPathHook()
 {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-		void* roothidehooks = dlopen(JBROOT_PATH("/basebin/roothidehooks.dylib"), RTLD_NOW);
-		ASSERT(roothidehooks != NULL);
+        const char *hooksPath = JBROOT_PATH("/basebin/roothidehooks.dylib");
+        const char *depPath = JBROOT_PATH("/basebin/.jbroot/usr/lib/libroothide.dylib");
+        if (access(hooksPath, F_OK) != 0) {
+            fprintf(stderr, "[roothide] roothidehooks missing: %s\n", hooksPath);
+            return;
+        }
+        if (access(depPath, F_OK) != 0) {
+            fprintf(stderr, "[roothide] libroothide dependency missing: %s\n", depPath);
+        }
+		void* roothidehooks = dlopen(hooksPath, RTLD_NOW);
+        if (roothidehooks == NULL) {
+            fprintf(stderr, "[roothide] dlopen roothidehooks failed: %s\n", dlerror());
+            return;
+        }
 		void (*pathhook)() = dlsym(roothidehooks, "pathhook");
-		ASSERT(pathhook != NULL);
+        if (pathhook == NULL) {
+            fprintf(stderr, "[roothide] pathhook symbol missing: %s\n", dlerror());
+            return;
+        }
 		pathhook();
 	});
 }

@@ -112,6 +112,7 @@ dopamine: .build .include libjailbreak XPF ChOma
 	cp _external/basebin/.version .build
 	cp _external/basebin/.version-roothide .build
 	cp _external/basebin/prebuilt/* .build || true
+	ln -s .. .build/.jbroot
 
 .include:
 	rm -rf .include

@@ -86,6 +86,52 @@ int ensure_randomized_cdhash(const char* inputPath, void* cdhashOut)
 	return ensure_randomized_cdhash_for_slice(inputPath, -1, cdhashOut);
 }
 
+int ensure_randomized_cdhash_all_slices(const char* inputPath, cdhash_t **cdhashesOut, uint32_t *cdhashCountOut)
+{
+	if (cdhashesOut) *cdhashesOut = NULL;
+	if (cdhashCountOut) *cdhashCountOut = 0;
+
+	__block uint64_t *offsets = NULL;
+	__block uint32_t count = 0;
+	Fat *fat = fat_init_from_path(inputPath);
+	if (fat) {
+		fat_enumerate_slices(fat, ^(MachO *macho, bool *stop) {
+			offsets = realloc(offsets, (count + 1) * sizeof(uint64_t));
+			offsets[count++] = macho->archDescriptor.offset;
+		});
+		fat_free(fat);
+	}
+
+	cdhash_t *out = NULL;
+	uint32_t outCount = 0;
+	if (count == 0) {
+		cdhash_t h = {0};
+		if (ensure_randomized_cdhash_for_slice(inputPath, -1, h) == 0) {
+			out = malloc(sizeof(cdhash_t));
+			memcpy(out[0], h, sizeof(cdhash_t));
+			outCount = 1;
+		}
+	}
+	else {
+		for (uint32_t i = 0; i < count; i++) {
+			cdhash_t h = {0};
+			if (ensure_randomized_cdhash_for_slice(inputPath, offsets[i], h) == 0) {
+				out = realloc(out, (outCount + 1) * sizeof(cdhash_t));
+				memcpy(out[outCount], h, sizeof(cdhash_t));
+				outCount++;
+			}
+		}
+	}
+	free(offsets);
+	if (!out || outCount == 0) {
+		free(out);
+		return -1;
+	}
+	if (cdhashesOut) *cdhashesOut = out;
+	if (cdhashCountOut) *cdhashCountOut = outCount;
+	return 0;
+}
+
 /* on ios16(+?)
 1: if an executable has process(es) running it, after opening it with open(O_RDWR), 
 		it can no longer be executed (EBADMACHO) until the previous process(es) exits.

@@ -1011,6 +1011,115 @@ void proc_ucred_update(uint64_t proc, uint64_t newUcred)
 	}
 }
 
+typedef struct {
+	uint32_t pid;
+	uint32_t pad0;
+	uint64_t proc;
+	uint64_t orgUcred;
+	uint64_t newUcred;
+	uint32_t refCount;
+	uint32_t pad1;
+} ucred_borrow_entry_t;
+
+static ucred_borrow_entry_t gUcredBorrows[32];
+static pthread_mutex_t gUcredBorrowLock = PTHREAD_MUTEX_INITIALIZER;
+
+bool ucred_content_is_hashed(void)
+{
+	if (__builtin_available(iOS 17.0, *)) {
+		return gSystemInfo.kernelStruct.ucred_rw.exists;
+	}
+	return false;
+}
+
+static ucred_borrow_entry_t *ucred_borrow_find(pid_t pid, uint64_t proc)
+{
+	for (int i = 0; i < 32; i++) {
+		ucred_borrow_entry_t *entry = &gUcredBorrows[i];
+		if (entry->proc != 0) {
+			if (entry->pid == pid && entry->proc == proc && proc_ucred(proc) == entry->newUcred) {
+				return entry;
+			}
+			if (entry->pid == pid) {
+				memset(entry, 0, sizeof(*entry));
+			}
+		}
+	}
+	return NULL;
+}
+
+bool proc_ucred_is_borrowed(pid_t pid, uint64_t proc)
+{
+	pthread_mutex_lock(&gUcredBorrowLock);
+	bool result = ucred_borrow_find(pid, proc) != NULL;
+	pthread_mutex_unlock(&gUcredBorrowLock);
+	return result;
+}
+
+int proc_ucred_borrow(pid_t pid, uint64_t proc, uint64_t newUcred, uint64_t *orgUcred)
+{
+	if (proc == 0 || newUcred == 0) return -1;
+
+	int result = -1;
+	pthread_mutex_lock(&gUcredBorrowLock);
+
+	ucred_borrow_entry_t *entry = ucred_borrow_find(pid, proc);
+	if (entry != NULL) {
+		entry->refCount++;
+		if (orgUcred) *orgUcred = entry->orgUcred;
+		result = 0;
+	}
+	else {
+		uint64_t oldUcred = proc_ucred(proc);
+		for (int i = 0; i < 32 && oldUcred != 0; i++) {
+			ucred_borrow_entry_t *candidate = &gUcredBorrows[i];
+			if (candidate->proc != 0 && proc_find(candidate->pid) != candidate->proc) {
+				memset(candidate, 0, sizeof(*candidate));
+			}
+			if (candidate->proc == 0) {
+				if (oldUcred != newUcred) {
+					kauth_cred_ref(newUcred);
+					kauth_cred_hold(newUcred);
+					proc_ucred_update(proc, newUcred);
+				}
+				candidate->pid = pid;
+				candidate->proc = proc;
+				candidate->orgUcred = oldUcred;
+				candidate->newUcred = newUcred;
+				candidate->refCount = 1;
+				if (orgUcred) *orgUcred = oldUcred;
+				result = 0;
+				break;
+			}
+		}
+	}
+
+	pthread_mutex_unlock(&gUcredBorrowLock);
+	return result;
+}
+
+int proc_ucred_return(pid_t pid, uint64_t proc)
+{
+	if (proc == 0) return -1;
+
+	int result = 1;
+	pthread_mutex_lock(&gUcredBorrowLock);
+	ucred_borrow_entry_t *entry = ucred_borrow_find(pid, proc);
+	if (entry != NULL) {
+		if (--entry->refCount == 0) {
+			if (entry->orgUcred != entry->newUcred) {
+				proc_ucred_update(proc, entry->orgUcred);
+				kauth_cred_drop(entry->newUcred);
+				kauth_cred_unref(entry->newUcred);
+			}
+			memset(entry, 0, sizeof(*entry));
+		}
+		result = 0;
+	}
+	pthread_mutex_unlock(&gUcredBorrowLock);
+	return result;
+}
+
 // NOTE: This functions assumes both processes to be in a somewhat paused state
 // Right now, in practice this is
 // procCopyTo: dyldhook or systemhook checking in (paused, waiting for response from launchd)

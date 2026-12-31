@@ -131,6 +131,13 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 		}
 	}
 
+	if (!siginfo && ksymbol(SPTMArgs) && gSystemInfo.jailbreakInfo.rootPath && gSystemInfo.jailbreakInfo.rootPath[0]) {
+		char path[PATH_MAX];
+		if (fcntl(fd, F_GETPATH, path) == 0 && string_has_prefix(path, gSystemInfo.jailbreakInfo.rootPath)) {
+			csadhoc_fix_executable(path);
+		}
+	}
+
 /************************ roothide specfic ************************/
 cdhash_t *cdhashes = NULL;
 uint32_t cdhashCount = 0;
@@ -570,6 +577,30 @@ static int systemwide_cs_revalidate(audit_token_t *callerToken)
 	return -1;
 }
 
+static int systemwide_fix_setuid_now(audit_token_t *callerToken, int64_t requestedPid)
+{
+	pid_t pid = audit_token_to_pid(*callerToken);
+	if (requestedPid != pid) return -1;
+
+	char path[4*MAXPATHLEN];
+	if (proc_pidpath(pid, path, sizeof(path)) <= 0) return -1;
+	char realPath[PATH_MAX];
+	char realJbPath[PATH_MAX];
+	const char *jbPath = JBROOT_PATH("/Applications/Sileo.app/giveMeRoot");
+	if (realpath(path, realPath) == NULL || realpath(jbPath, realJbPath) == NULL) return -1;
+	if (strcmp(realPath, realJbPath) != 0 &&
+	    strcmp(realPath, "/var/jb/Applications/Sileo.app/giveMeRoot") != 0 &&
+	    strcmp(realPath, "/Applications/Sileo.app/giveMeRoot") != 0) {
+		return -1;
+	}
+
+	uint64_t proc = proc_find(pid);
+	if (!proc) return -1;
+	int r = proc_ucred_borrow(pid, proc, proc_ucred(proc_self()), NULL);
+	proc_rele(proc);
+	return r;
+}
+
 static int systemwide_persona_fix(audit_token_t *callerToken, int childPid, uid_t overwriteUid, gid_t overwriteGid)
 {
 	bool hasPersonaMgmtEntitlement = false;
@@ -698,6 +729,14 @@ struct jbserver_domain gSystemwideDomain = {
 				{ .name = "child-pid", .type = JBS_TYPE_UINT64, .out = false },
 				{ .name = "overwrite-uid", .type = JBS_TYPE_UINT64, .out = false },
 				{ .name = "overwrite-gid", .type = JBS_TYPE_UINT64, .out = false },
+			},
+		},
+		// JBS_SYSTEMWIDE_FIX_SETUID_NOW
+		{
+			.handler = systemwide_fix_setuid_now,
+			.args = (jbserver_arg[]) {
+				{ .name = "caller-token", .type = JBS_TYPE_CALLER_TOKEN, .out = false },
+				{ .name = "pid", .type = JBS_TYPE_UINT64, .out = false },
 			},
 		},
 		{ 0 },

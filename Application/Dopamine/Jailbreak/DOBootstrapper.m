@@ -12,14 +12,24 @@
 #import <libjailbreak/info.h>
 #import <libjailbreak/util.h>
 #import <libjailbreak/jbclient_xpc.h>
+#import <libjailbreak/signatures.h>
+#import <libjailbreak/trustcache.h>
 #import <sys/mount.h>
 #import <dlfcn.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <errno.h>
 #import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <signal.h>
+#import <pwd.h>
+#import <grp.h>
+#import <stddef.h>
 #import "NSString+Version.h"
 
 #define LIBKRW_DOPAMINE_BUNDLED_VERSION @"2.0.3"
 #define LIBROOT_DOPAMINE_BUNDLED_VERSION @"1.0.1"
-#define BASEBIN_LINK_BUNDLED_VERSION @"1.0.0"
+#define BASEBIN_LINK_BUNDLED_VERSION @"1.0.1"
 #define LAUNCHCTL_BUNDLED_VERSION @"1:1.2.0"
 
 static NSDictionary *gBundledPackages = @{
@@ -43,6 +53,101 @@ struct hfs_mount_args {
 };
 
 NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
+
+static NSError *bootstrapErrorWithDescription(NSString *description)
+{
+    return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : description}];
+}
+
+typedef struct {
+    int (*open_v2)(const char *filename, void **db, int flags, const char *vfs);
+    int (*exec)(void *db, const char *sql, int (*callback)(void *, int, char **, char **), void *arg, char **errmsg);
+    const char *(*errmsg)(void *db);
+    int (*close)(void *db);
+    void (*free)(void *ptr);
+    int (*total_changes)(void *db);
+} wlan_sqlite_funcs;
+
+static BOOL update_wlan_db(NSString *dbPath, NSSet<NSString *> *bundleIDs, wlan_sqlite_funcs *funcs, int busyTimeoutMs, int maxRetries, BOOL *changedOut, NSString **errorOut)
+{
+    void *db = NULL;
+    if (funcs->open_v2(dbPath.fileSystemRepresentation, &db, 6, NULL) == 0 && db != NULL) {
+        NSString *pragma = [NSString stringWithFormat:@"PRAGMA busy_timeout=%d;", busyTimeoutMs];
+        funcs->exec(db, pragma.UTF8String, NULL, NULL, NULL);
+        BOOL ok = YES;
+        NSString *lastError = @"CellularUsage.db WLAN permission update failed";
+        for (int i = 0; i < maxRetries && ok; i++) {
+            ok = YES;
+            for (NSString *bundleID in bundleIDs) {
+                NSString *escaped = [bundleID stringByReplacingOccurrencesOfString:@"'" withString:@"''"];
+                NSString *sql = [NSString stringWithFormat:@"UPDATE bundle_info SET flags=1 WHERE bundle_id='%@' AND flags=48;INSERT INTO bundle_info(bundle_id, flags) SELECT '%@', 1 WHERE NOT EXISTS (SELECT 1 FROM bundle_info WHERE bundle_id='%@');", escaped, escaped, escaped];
+                char *sqlError = NULL;
+                if (funcs->exec(db, sql.UTF8String, NULL, NULL, &sqlError) != 0) {
+                    ok = NO;
+                    if (sqlError != NULL) {
+                        lastError = [NSString stringWithFormat:@"CellularUsage.db WLAN update failed: %s", sqlError];
+                    }
+                    if (sqlError != NULL && funcs->free != NULL) funcs->free(sqlError);
+                    break;
+                }
+            }
+            if (!ok) usleep(200000);
+        }
+        funcs->exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        if (changedOut != NULL) {
+            *changedOut = funcs->total_changes != NULL && funcs->total_changes(db) > 0;
+        }
+        funcs->close(db);
+        if (!ok && errorOut != NULL) *errorOut = lastError;
+        return ok;
+    } else {
+        if (errorOut != NULL) {
+            if (db != NULL && funcs->errmsg != NULL) {
+                *errorOut = [NSString stringWithFormat:@"Could not open %@: %s", dbPath, funcs->errmsg(db)];
+            } else {
+                *errorOut = [NSString stringWithFormat:@"Could not open %@: open failed", dbPath];
+            }
+        }
+        if (db != NULL && funcs->close != NULL) funcs->close(db);
+        return NO;
+    }
+}
+
+static void fix_wlan_db_ownership(NSString *path)
+{
+    struct passwd *pw = getpwnam("_wireless");
+    struct group *gr = getgrnam("_wireless");
+    if (pw != NULL && gr != NULL) {
+        chown(path.fileSystemRepresentation, pw->pw_uid, gr->gr_gid);
+    }
+    chmod(path.fileSystemRepresentation, 0644);
+}
+
+static void restart_network_policy_daemons(void)
+{
+    static const char *names[3] = {"CommCenter", "CommCenterMobileHelper", "nehelper"};
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return;
+    uint8_t *buffer = malloc(size);
+    if (buffer == NULL) return;
+    if (sysctl(mib, 4, buffer, &size, NULL, 0) == 0) {
+        size_t count = size / sizeof(struct kinfo_proc);
+        struct kinfo_proc *procs = (struct kinfo_proc *)buffer;
+        for (size_t i = 0; i < count; i++) {
+            const char *comm = procs[i].kp_proc.p_comm;
+            for (int j = 0; j < 3; j++) {
+                if (strncmp(comm, names[j], 17) == 0) {
+                    kill(procs[i].kp_proc.p_pid, SIGTERM);
+                    break;
+                }
+            }
+        }
+    }
+    free(buffer);
+    usleep(500000);
+}
+
 
 @implementation DOBootstrapper
 
@@ -1389,6 +1494,129 @@ int getCFMajorVersion(void)
     return 0;
 }
 
+- (NSError *)grantNetworkPermissionToJailbreakApps
+{
+    NSString *dbPath = @"/var/wireless/Library/Databases/CellularUsage.db";
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:dbPath]) return nil;
+
+    NSMutableSet<NSString *> *bundleIDs = [NSMutableSet setWithObject:@"org.coolstar.SileoStore"];
+    NSString *applicationsPath = jbrootPrefix(@"/Applications");
+    NSArray *applications = [fileManager contentsOfDirectoryAtPath:applicationsPath error:nil];
+    for (NSString *applicationName in applications) {
+        if (![applicationName hasSuffix:@".app"]) continue;
+        NSString *infoPath = [applicationsPath stringByAppendingPathComponent:applicationName];
+        infoPath = [infoPath stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+        id bundleID = info[@"CFBundleIdentifier"];
+        if ([bundleID isKindOfClass:[NSString class]] && [bundleID length] != 0) {
+            [bundleIDs addObject:bundleID];
+        }
+    }
+
+    void *sqliteHandle = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY);
+    if (sqliteHandle == NULL) {
+        return bootstrapErrorWithDescription(@"libsqlite3 unavailable for WLAN permission grant");
+    }
+    wlan_sqlite_funcs funcs = {0};
+    funcs.open_v2 = dlsym(sqliteHandle, "sqlite3_open_v2");
+    funcs.exec = dlsym(sqliteHandle, "sqlite3_exec");
+    funcs.errmsg = dlsym(sqliteHandle, "sqlite3_errmsg");
+    funcs.close = dlsym(sqliteHandle, "sqlite3_close");
+    funcs.free = dlsym(sqliteHandle, "sqlite3_free");
+    funcs.total_changes = dlsym(sqliteHandle, "sqlite3_total_changes");
+    if (!funcs.open_v2 || !funcs.exec || !funcs.close) {
+        dlclose(sqliteHandle);
+        return bootstrapErrorWithDescription(@"libsqlite3 unavailable for WLAN permission grant");
+    }
+
+    BOOL updated = NO;
+    BOOL changed = NO;
+    BOOL replaced = NO;
+    NSString *errorDescription = nil;
+    updated = update_wlan_db(dbPath, bundleIDs, &funcs, 3000, 2, &changed, &errorDescription);
+    if (!updated) {
+        NSString *tempPath = [dbPath stringByAppendingString:@".dopamine-tmp"];
+        [fileManager removeItemAtPath:tempPath error:nil];
+        NSError *copyError = nil;
+        if ([fileManager copyItemAtPath:dbPath toPath:tempPath error:&copyError]) {
+            BOOL tempChanged = NO;
+            BOOL tempUpdated = update_wlan_db(tempPath, bundleIDs, &funcs, 5000, 2, &tempChanged, &errorDescription);
+            if (tempUpdated) {
+                fix_wlan_db_ownership(tempPath);
+                if (rename(tempPath.fileSystemRepresentation, dbPath.fileSystemRepresentation) == 0) {
+                    updated = YES;
+                    changed = YES;
+                    replaced = YES;
+                } else {
+                    errorDescription = [NSString stringWithFormat:@"Could not replace CellularUsage.db: %s", strerror(errno)];
+                }
+            }
+        } else {
+            errorDescription = [NSString stringWithFormat:@"Could not copy CellularUsage.db: %@", copyError.localizedDescription];
+        }
+        [fileManager removeItemAtPath:tempPath error:nil];
+    }
+    dlclose(sqliteHandle);
+
+    if (!updated) {
+        return bootstrapErrorWithDescription(errorDescription ?: @"CellularUsage.db WLAN permission update failed");
+    }
+
+    fix_wlan_db_ownership(dbPath);
+    struct passwd *pw = getpwnam("_wireless");
+    struct group *gr = getgrnam("_wireless");
+    static const char *suffixes[3] = {"-wal", "-shm", "-journal"};
+    for (int i = 0; i < 3; i++) {
+        NSString *sidecarPath = [dbPath stringByAppendingString:[NSString stringWithUTF8String:suffixes[i]]];
+        if (changed) {
+            unlink(sidecarPath.fileSystemRepresentation);
+        } else if (pw != NULL && gr != NULL) {
+            chown(sidecarPath.fileSystemRepresentation, pw->pw_uid, gr->gr_gid);
+        }
+    }
+    (void)replaced;
+    if (changed) restart_network_policy_daemons();
+    return nil;
+}
+
+- (NSError *)prepareSileoPackageLists
+{
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *directoryPath = jbrootPrefix(@"/var/lib/apt/sileolists");
+    NSDictionary *ownershipAttributes = @{
+        NSFileOwnerAccountID : @501,
+        NSFileGroupOwnerAccountID : @501,
+    };
+    NSDictionary *directoryAttributes = @{
+        NSFileOwnerAccountID : @501,
+        NSFileGroupOwnerAccountID : @501,
+        NSFilePosixPermissions : @0755,
+    };
+    NSError *error = nil;
+    if (![fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:YES attributes:ownershipAttributes error:&error] ||
+        ![fileManager setAttributes:directoryAttributes ofItemAtPath:directoryPath error:&error]) {
+        return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+    }
+    NSArray *contents = [fileManager contentsOfDirectoryAtPath:directoryPath error:&error];
+    if (!contents) {
+        return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+    }
+    for (NSString *name in contents) {
+        NSString *itemPath = [directoryPath stringByAppendingPathComponent:name];
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:itemPath error:&error];
+        if (!attributes) {
+            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+        }
+        if ([attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            if (![fileManager setAttributes:ownershipAttributes ofItemAtPath:itemPath error:&error]) {
+                return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+            }
+        }
+    }
+    return nil;
+}
+
 - (NSError *)finalizeBootstrap
 {
     // Initial setup on first jailbreak
@@ -1430,6 +1658,31 @@ int getCFMajorVersion(void)
         }
     }
     
+    NSArray *enabledManagers = [[DOUIManager sharedInstance] enabledPackageManagers];
+    BOOL missingPackageManager = NO;
+    for (NSDictionary *packageManagerDict in enabledManagers) {
+        NSString *packageName = packageManagerDict[@"Package"];
+        NSString *appName = nil;
+        if ([packageName isEqualToString:@"sileo.deb"]) appName = @"Sileo.app";
+        else if ([packageName isEqualToString:@"zebra.deb"]) appName = @"Zebra.app";
+        if (appName && ![[NSFileManager defaultManager] fileExistsAtPath:jbrootPrefix([@"/Applications" stringByAppendingPathComponent:appName])]) {
+            missingPackageManager = YES;
+            break;
+        }
+    }
+    if (missingPackageManager) {
+        NSError *packageManagerError = [self installPackageManagers];
+        if (packageManagerError) return packageManagerError;
+    }
+
+    if (![[self installedVersionForPackageWithIdentifier:@"com.roothide.manager"] isEqualToString:@"1.4.7"]) {
+        NSString *roothideManager = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"roothideapp.deb"];
+        int r = [self installPackage:roothideManager];
+        if (r != 0) {
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to update roothideManager: %d\n", r]}];
+        }
+    }
+
     BOOL shouldInstallLibkrw = [self shouldInstallPackage:@"libkrw0-dopamine"];
     BOOL shouldInstallBasebinLink = [self shouldInstallPackage:@"dopamine-basebin-link"];
     BOOL shouldInstallLaunchctl = NO;
@@ -1475,6 +1728,17 @@ int getCFMajorVersion(void)
     }
 
 
+    if (![self installedVersionForPackageWithIdentifier:@"dhinakg-keyring"]) {
+        NSString *keyringPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"dhinakg-keyring.deb"];
+        int r = [self installPackage:keyringPath];
+        if (r != 0) {
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install ElleKit keyring: %d", r]}];
+        }
+    }
+
+    NSError *prepareListsError = [self prepareSileoPackageLists];
+    if (prepareListsError) return prepareListsError;
+
     if ([self fileOrSymlinkExistsAtPath:jbrootPrefix(@"/usr/lib/libroot.dylib")]) {
         [[NSFileManager defaultManager] removeItemAtPath:jbrootPrefix(@"/usr/lib/libroot.dylib") error:nil];
     }
@@ -1500,6 +1764,12 @@ int getCFMajorVersion(void)
         [@"" writeToFile:jbrootPrefix(@"/.installed_palera1n") atomically:YES encoding:NSUTF8StringEncoding error:nil];
     } else {
         [[NSFileManager defaultManager] removeItemAtPath:jbrootPrefix(@"/.installed_palera1n") error:nil];
+    }
+
+    NSError *wlanError = [self grantNetworkPermissionToJailbreakApps];
+    if (wlanError) {
+        NSLog(@"WLAN permission grant failed: %@", wlanError);
+        [[DOUIManager sharedInstance] sendLog:@"WLAN permission grant failed" debug:YES];
     }
 
     return nil;

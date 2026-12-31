@@ -485,12 +485,17 @@ int randomizeAndLoadBasebinTrustcache(const char* basebinPath)
         [fileURL getResourceValue:&isFile forKey:NSURLIsRegularFileKey error:nil];
         if(!isFile || !isFile.boolValue) continue;
 
-        cdhash_t cdhash={0};
-        if(ensure_randomized_cdhash(fileURL.path.fileSystemRepresentation, cdhash) == 0) {
-            basebins_cdhashes = realloc(basebins_cdhashes, (basebins_cdhashesCount+1) * sizeof(cdhash_t));
-            memcpy(&basebins_cdhashes[basebins_cdhashesCount], cdhash, sizeof(cdhash_t));
-            basebins_cdhashesCount++;
+        extern int ensure_randomized_cdhash_all_slices(const char* inputPath, cdhash_t **cdhashesOut, uint32_t *cdhashCountOut);
+        cdhash_t *sliceHashes = NULL;
+        uint32_t sliceHashCount = 0;
+        if (ensure_randomized_cdhash_all_slices(fileURL.path.fileSystemRepresentation, &sliceHashes, &sliceHashCount) == 0) {
+            for (uint32_t i = 0; i < sliceHashCount; i++) {
+                basebins_cdhashes = realloc(basebins_cdhashes, (basebins_cdhashesCount+1) * sizeof(cdhash_t));
+                memcpy(&basebins_cdhashes[basebins_cdhashesCount], sliceHashes[i], sizeof(cdhash_t));
+                basebins_cdhashesCount++;
+            }
         }
+        free(sliceHashes);
     }
 
     if(!basebins_cdhashes) {

@@ -488,10 +488,14 @@ roothide_init_with_checkin(JB_RootPath); // will hook dlopen* if necessary
 #endif
 
 	if (load_executable_path() == 0) {
+		char realUicachePath[PATH_MAX] = {0};
+		const char *uicachePath = JBROOT_PATH("/usr/bin/uicache");
+		bool isUicache = uicachePath && realpath(uicachePath, realUicachePath) && !strcmp(gExecutablePath, realUicachePath);
 		// Load rootlesshooks / watchdoghook when neccessary
 		if (!strcmp(gExecutablePath, "/usr/sbin/cfprefsd") ||
 			!strcmp(gExecutablePath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
-			!strcmp(gExecutablePath, "/usr/libexec/lsd")) {
+			!strcmp(gExecutablePath, "/usr/libexec/lsd") ||
+			isUicache) {
 			dlopen(JBROOT_PATH("/basebin/roothidehooks.dylib"), RTLD_NOW);
 		}
 		else if (!strcmp(gExecutablePath, "/usr/libexec/watchdogd")) {
